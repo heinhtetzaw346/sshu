@@ -5,3 +5,4 @@ dist
 bin
 out
 .agent-files
+.venv

@@ -1,5 +1,6 @@
 import typer
 import getpass
+import socket
 from pathlib import Path
 from fabric import Connection
 import paramiko
@@ -16,15 +17,48 @@ ssh_dir = home_dir / ".ssh"
 ssh_cfg = ssh_dir / "config"
 sshu_marker = "#### Managed by SSHU ####"
 
+connect_timeout = 15
+banner_timeout = 15
+
+
+def get_host_key(hostname:str, port:str):
+    # no auth here, so no ssh keys tried, so no MaxAuthTries burn
+    last_error = None
+
+    for af, socktype, proto, _, sockaddr in socket.getaddrinfo(
+        hostname, int(port), type=socket.SOCK_STREAM
+    ):
+        sock = socket.socket(af, socktype, proto)
+        sock.settimeout(connect_timeout)
+        transport = None
+        try:
+            sock.connect(sockaddr)
+            transport = paramiko.Transport(sock)
+            transport.banner_timeout = banner_timeout
+            transport.start_client(timeout=connect_timeout)
+            return transport.get_remote_server_key()
+        except (OSError, paramiko.SSHException) as e:
+            last_error = e
+            logger.debug(f"Host key retrieval via {sockaddr} failed -> {type(e).__name__} – {e}")
+        finally:
+            if transport is not None:
+                transport.close()
+            sock.close()
+
+    raise last_error if last_error is not None else paramiko.SSHException(
+        f"Could not retrieve host key for {hostname}"
+    )
+
+
 def get_server_pubkey(hostname:str, user:str, port:str, retries: int):
-    conn = paramiko.SSHClient()
-    conn.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     known_host_string: str = ""
     try:
         logger.info("Connecting to the remote server for pubkey retrieval")
-        conn.connect(hostname=hostname, username=user, port=int(port), password="")
-    except (paramiko.AuthenticationException, paramiko.SSHException) as auth_err:
-        logger.info(f"Auth / Connection restriction bypassed: {type(auth_err).__name__}")
+        srv_key = get_host_key(hostname, port)
+        srv_key_type = srv_key.get_name()
+        srv_key_b64 = srv_key.get_base64()
+        known_host_string = f"{hostname} {srv_key_type} {srv_key_b64}\n"
+        logger.debug(f"known_host_string -> {known_host_string}")
     except Exception as e:
         logger.error(f"Error getting server public key -> {e}")
         typer.secho(f"Error: {type(e).__name__} – {e}", fg=typer.colors.BRIGHT_RED)
@@ -36,14 +70,6 @@ def get_server_pubkey(hostname:str, user:str, port:str, retries: int):
             logger.error(f"Failed to copy pubkey to '{hostname}' after multiple retries.")
             typer.echo(f"host [{hostname}] failed after multiple retries")
             sys.exit()
-
-    trans = conn.get_transport()
-    if trans is not None:
-        srv_key = trans.get_remote_server_key()  
-        srv_key_type = srv_key.get_name()
-        srv_key_b64 = srv_key.get_base64()
-        known_host_string = f"{hostname} {srv_key_type} {srv_key_b64}\n"
-        logger.debug(f"known_host_string -> {known_host_string}")
 
     with open(f"{ssh_dir}/known_hosts", mode="r") as f:
         tmp_known_hosts_content = f.readlines()
